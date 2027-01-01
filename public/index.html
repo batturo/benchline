@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en-NZ">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Benchline</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --ink: #1d2327; --soft: #5b656c; --line: #cfd6da; --bg: #eef1f2; --paper: #fff; --accent: #7a1f3d; --warn: #9a3b00; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, sans-serif; color: var(--ink); background: var(--bg); }
+  header, main { max-width: 1280px; margin: auto; padding: 16px 24px; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 32px; align-items: baseline; }
+  h1 { font-size: 20px; margin: 0; } h2 { font-size: 17px; margin: 32px 0 8px; } h3 { font-size: 14px; margin: 0 0 8px; }
+  #metrics { display: flex; flex-wrap: wrap; gap: 4px 24px; margin: 0; color: var(--soft); }
+  #metrics b { color: var(--ink); font-variant-numeric: tabular-nums; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { padding: 8px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); cursor: pointer; }
+  button:hover { border-color: var(--ink); } button:disabled { opacity: .5; cursor: default; }
+  button.main { background: var(--accent); border-color: var(--accent); color: #fff; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  input, textarea { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); }
+  .card { background: var(--paper); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 12px; }
+  .review { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 24px; }
+  .raw { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+  .fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+  label { font-size: 13px; color: var(--soft); display: block; } label input { color: var(--ink); font-size: 15px; }
+  label.blank input { border-color: var(--warn); }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 14px; }
+  .note { color: var(--soft); font-size: 13px; } .late, .error { color: var(--warn); font-weight: 600; }
+  #board { display: grid; grid-template-columns: repeat(6, minmax(180px, 1fr)); gap: 12px; overflow-x: auto; padding-bottom: 8px; }
+  .job { padding: 12px; margin-bottom: 8px; } .job p { margin: 0 0 6px; overflow-wrap: anywhere; } .job button { width: 100%; }
+  #status { min-height: 22px; margin: 8px 0; }
+  a { color: var(--accent); }
+  @media (max-width: 760px) { .review { grid-template-columns: 1fr; } header, main { padding: 12px 16px; } }
+</style>
+<header><h1>Benchline</h1><p id="metrics"></p></header>
+<main>
+  <form id="add" class="card">
+    <label for="message">Paste an enquiry from email, Instagram or a phone note</label>
+    <textarea id="message" rows="2" required maxlength="20000"></textarea>
+    <div class="actions"><button class="main">Read enquiry</button><span id="reading" class="note"></span></div>
+  </form>
+  <p id="status" role="status"></p>
+  <h2>To review</h2><div id="review"></div>
+  <h2>Workshop</h2><div id="board" tabindex="0" role="region" aria-label="Workshop board"></div>
+  <div class="actions"><button id="export">Export finished jobs for Xero</button><span id="export-note" class="note"></span></div>
+</main>
+<script>
+const LABELS = { customer_name: 'Customer', email: 'Email', phone: 'Phone', item: 'Piece', metal: 'Metal', stone: 'Stone', ring_size: 'Ring size', budget_nzd: 'Budget (NZD)', needed_by: 'Needed by', quote_nzd: 'Quote incl. GST (NZD)' };
+const $ = (id) => document.getElementById(id);
+// Customer text only ever goes in as text, never as HTML.
+function el(tag, props = {}, ...kids) { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; }
+const mail = (to, subject, body) => `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+const day = (d) => new Date(d + 'T00:00').toLocaleDateString('en-NZ', { day: 'numeric', month: 'short', year: 'numeric' });
+const cards = new Map();
+
+function say(text, error) { $('status').textContent = text; $('status').className = error ? 'error' : 'note'; }
+async function api(path, body) {
+  const res = await fetch(path, body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error);
+  return data;
+}
+async function act(button, fn) {
+  button.disabled = true;
+  try { await fn(); await refresh(); } catch (e) { say(e.message, true); } finally { button.disabled = false; }
+}
+
+function reviewCard(e) {
+  const form = el('form', { noValidate: true });
+  const fields = el('div', { className: 'fields' });
+  for (const [name, label] of Object.entries(LABELS)) {
+    const money = name.endsWith('_nzd');
+    const input = el('input', { name, value: e.draft[name] ?? '', type: name === 'needed_by' ? 'date' : money ? 'number' : 'text' });
+    if (money) { input.min = 0; input.step = '0.01'; }
+    const wrap = el('label', {}, label, input);
+    const mark = () => wrap.classList.toggle('blank', !input.value);
+    input.addEventListener('input', mark); mark();
+    fields.append(wrap);
+  }
+  const values = () => Object.fromEntries([...new FormData(form)].map(([k, v]) => [k, v.trim() === '' ? null : k.endsWith('_nzd') ? Number(v) : v]));
+  const approve = el('button', { className: 'main', textContent: 'Approve as job' });
+  const ask = el('button', { type: 'button', textContent: 'Email about missing details' });
+  const dismiss = el('button', { type: 'button', textContent: 'Not a job' });
+  form.onsubmit = (ev) => { ev.preventDefault(); act(approve, async () => { await api(`/api/enquiries/${e.id}/approve`, values()); say('Job created in Design.'); }); };
+  dismiss.onclick = () => act(dismiss, async () => { await api(`/api/enquiries/${e.id}/dismiss`, {}); say('Enquiry set aside.'); });
+  ask.onclick = () => {
+    const v = values();
+    const missing = Object.keys(LABELS).filter((k) => v[k] === null && k !== 'quote_nzd' && k !== 'email' && (k !== 'ring_size' || /ring|band/i.test(v.item ?? '')));
+    if (!v.email) return say('There is no email address for this customer.', true);
+    if (!missing.length) return say('Nothing is missing.');
+    location.href = mail(v.email, 'Your jewellery enquiry', `Hi ${v.customer_name ?? 'there'},\n\nThank you for your enquiry. So we can prepare a quote, could you please tell us:\n\n${missing.map((k) => '- ' + LABELS[k]).join('\n')}\n\nKind regards`);
+  };
+  form.append(fields, el('div', { className: 'actions' }, approve, ask, dismiss));
+  return el('article', { className: 'card review' },
+    el('div', {}, el('h3', { textContent: 'What the customer wrote' }), el('p', { className: 'raw', textContent: e.raw }),
+      el('p', { className: 'note', textContent: `Received ${new Date(e.received_at).toLocaleString('en-NZ')}. Fields filled by ${e.source === 'claude' ? 'Claude' : 'keyword rules'}. Check them before approving.` })),
+    form);
+}
+
+function jobCard(j, stages, today) {
+  const next = stages[stages.indexOf(j.stage) + 1];
+  const late = j.needed_by < today && !['ready', 'collected'].includes(j.stage);
+  const card = el('article', { className: 'card job' },
+    el('h3', { textContent: `#${j.id} ${j.customer_name}` }),
+    el('p', { textContent: [j.item, j.metal, j.stone, j.ring_size && `size ${j.ring_size}`].filter(Boolean).join(', ') }),
+    el('p', { className: late ? 'late' : 'note', textContent: `${late ? 'Overdue: ' : 'Due '}${day(j.needed_by)}` }),
+    el('p', {}, el('a', { textContent: 'Email an update', href: mail(j.email, `Your ${j.item}`, `Hi ${j.customer_name},\n\n${j.stage === 'ready' ? `Your ${j.item} is ready to collect.` : `A quick update: your ${j.item} is now at the ${j.stage} stage.`}\n\nKind regards`) })));
+  if (next) {
+    const b = el('button', { textContent: `Move to ${next}` });
+    b.onclick = () => act(b, async () => { await api(`/api/jobs/${j.id}/advance`, { from: j.stage }); say(`Job #${j.id} moved to ${next}.`); });
+    card.append(b);
+  }
+  return card;
+}
+
+let lastBoard;
+async function refresh() {
+  const o = await api('/api/overview');
+  const m = o.metrics;
+  const stat = (v, label) => el('span', {}, el('b', { textContent: v ?? '–' }), ` ${label}`);
+  $('metrics').replaceChildren(stat(m.approved, 'enquiries turned into jobs'), stat(m.median_minutes_to_job, 'min median, enquiry to job'),
+    stat(m.fields_kept_pct === null ? null : m.fields_kept_pct + '%', 'of filled fields kept as read'), stat(m.overdue, 'overdue'));
+  $('reading').textContent = o.reading ? `Reading ${o.reading}…` : '';
+  // Keep existing cards so a refresh never wipes what someone is typing.
+  const ids = new Set(o.review.map((e) => e.id));
+  for (const [id, card] of cards) if (!ids.has(id)) { card.remove(); cards.delete(id); }
+  for (const e of o.review) if (!cards.has(e.id)) { cards.set(e.id, reviewCard(e)); $('review').append(cards.get(e.id)); }
+  $('review').querySelector('.empty')?.remove();
+  if (!o.review.length) $('review').append(el('p', { className: 'empty note', textContent: 'Nothing waiting. New enquiries appear here.' }));
+  const board = JSON.stringify([o.jobs, o.today]);
+  if (board !== lastBoard) {
+    lastBoard = board;
+    $('board').replaceChildren(...o.stages.map((s) => {
+      const jobs = o.jobs.filter((j) => j.stage === s);
+      return el('section', {}, el('h3', { textContent: `${s[0].toUpperCase()}${s.slice(1)} (${jobs.length})` }), ...jobs.map((j) => jobCard(j, o.stages, o.today)));
+    }));
+  }
+  $('export').disabled = !m.to_invoice;
+  $('export-note').textContent = m.to_invoice ? `${m.to_invoice} ready to invoice` : 'No finished jobs waiting for an invoice';
+}
+
+$('add').onsubmit = (ev) => {
+  ev.preventDefault();
+  act(ev.submitter, async () => { await api('/api/enquiries', { message: $('message').value }); $('message').value = ''; say('Enquiry saved.'); });
+};
+$('export').onclick = () => act($('export'), async () => {
+  const { id, count } = await api('/api/exports', {});
+  $('status').className = 'note';
+  $('status').replaceChildren(`${count} invoice${count === 1 ? '' : 's'} exported. `, el('a', { href: `/api/exports/${id}.csv`, textContent: 'Download again' }));
+  location.href = `/api/exports/${id}.csv`;
+});
+const poll = () => refresh().catch((e) => say(`Can't reach Benchline: ${e.message}`, true));
+poll();
+setInterval(poll, 4000);
+</script>
+</html>

@@ -1,0 +1,20 @@
+{
+  "name": "benchline",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Turns bespoke jewellery enquiries into tracked workshop jobs",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "demo": "DB_PATH=demo.db node demo.js && DB_PATH=demo.db node server.js",
+    "test": "node --test test/*.test.js",
+    "eval": "node eval.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
+    "zod": "^4.6.7"
+  }
+}
